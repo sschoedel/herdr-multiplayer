@@ -31,13 +31,10 @@ fn pane_border_title(label: &str, pane_width: u16, _focused: bool) -> Option<Str
     Some(format!(" {} ", truncate_end(label, max_label_width)))
 }
 
-// Full view computation reaches this helper for active and background panes.
-// Keep terminal queries narrow, allocation-free, and short under the core lock.
-fn terminal_inner_rect(rt: &TerminalRuntime, pane_inner: Rect, pane_scrollbars: bool) -> Rect {
-    terminal_inner_rect_for(pane_inner, pane_scrollbars && !rt.alternate_screen_active())
-}
-
-fn terminal_inner_rect_for(pane_inner: Rect, scrollbar_gutter: bool) -> Rect {
+// The gutter depends only on configuration, never on terminal state: a PTY width that
+// changed on alternate-screen switches would resize programs that switch screens while
+// handling a resize (omp does), and each resize would trigger the next one.
+fn terminal_inner_rect(pane_inner: Rect, scrollbar_gutter: bool) -> Rect {
     if !scrollbar_gutter || pane_inner.width <= 4 {
         return pane_inner;
     }
@@ -144,8 +141,7 @@ pub(crate) fn new_layout_terminal_sizes(
 }
 
 fn new_terminal_size(app: &AppState, pane_inner: Rect) -> (u16, u16) {
-    // A new program starts on the primary screen, which reserves the gutter.
-    let inner = terminal_inner_rect_for(pane_inner, app.pane_scrollbars);
+    let inner = terminal_inner_rect(pane_inner, app.pane_scrollbars);
     (
         inner.height.max(crate::pane::MIN_PANE_ROWS),
         inner.width.max(crate::pane::MIN_PANE_COLS),
@@ -292,7 +288,7 @@ fn stable_scrollbar_gutter(
     pane_inner: Rect,
     pane_scrollbars: bool,
 ) -> (Rect, Option<Rect>) {
-    let inner_rect = terminal_inner_rect(rt, pane_inner, pane_scrollbars);
+    let inner_rect = terminal_inner_rect(pane_inner, pane_scrollbars);
     if inner_rect == pane_inner {
         return (inner_rect, None);
     }
@@ -327,7 +323,7 @@ pub(super) fn resize_tab_panes(
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, focused_id)
         {
             let pane_inner = pane_inner_rect(area, zoomed_pane_borders(app, multi_pane));
-            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
+            let inner_rect = terminal_inner_rect(pane_inner, app.pane_scrollbars);
             if !app.direct_attach_resize_locks.contains(terminal_id) {
                 rt.resize(
                     inner_rect.height,
@@ -351,7 +347,7 @@ pub(super) fn resize_tab_panes(
         if let Some((terminal_id, rt)) =
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, info.id)
         {
-            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
+            let inner_rect = terminal_inner_rect(pane_inner, app.pane_scrollbars);
             if !app.direct_attach_resize_locks.contains(terminal_id) {
                 rt.resize(
                     inner_rect.height,
@@ -1335,7 +1331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alternate_screen_reclaims_scrollbar_gutter_and_restores_it_on_exit() {
+    async fn alternate_screen_keeps_pty_width_and_hides_scrollbar() {
         let mut app = AppState::test_new();
         let mut workspace = Workspace::test_new("test");
         let root_pane = workspace.tabs[0].root_pane;
@@ -1353,7 +1349,7 @@ mod tests {
 
         let area = Rect::new(10, 3, 40, 8);
         let terminal_runtimes = TerminalRuntimeRegistry::new();
-        let assert_geometry = |expected_width, has_scrollbar| {
+        let assert_geometry = |has_scrollbar| {
             let infos = compute_pane_infos(
                 &app,
                 &terminal_runtimes,
@@ -1363,20 +1359,20 @@ mod tests {
             );
             assert_eq!(
                 infos[0].inner_rect,
-                Rect::new(area.x, area.y, expected_width, area.height)
+                Rect::new(area.x, area.y, 39, area.height)
             );
             assert_eq!(infos[0].scrollbar_rect.is_some(), has_scrollbar);
             assert_eq!(
                 app.workspaces[0].tabs[0].runtimes[&root_pane].current_size(),
-                (area.height, expected_width)
+                (area.height, 39)
             );
         };
 
-        assert_geometry(39, true);
+        assert_geometry(true);
         app.workspaces[0].tabs[0].runtimes[&root_pane].test_process_pty_bytes(b"\x1b[?1049h");
-        assert_geometry(40, false);
+        assert_geometry(false);
         app.workspaces[0].tabs[0].runtimes[&root_pane].test_process_pty_bytes(b"\x1b[?1049l");
-        assert_geometry(39, true);
+        assert_geometry(true);
     }
 
     #[tokio::test]
